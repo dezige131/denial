@@ -684,6 +684,7 @@ pub(super) struct WaylandFrontend {
     /// observed by Flutter's gesture arena (`slot -> widget_id`).
     flutter_observed_touch_slots: HashMap<i32, u64>,
     client_touch_routes: HashMap<i32, ClientInputRoute>,
+    client_touch_presses: input::ClientTouchPresses<WlSurface>,
     /// Client contacts that started in a shell edge-swipe region and may
     /// still be claimed by Flutter.
     edge_swipe_candidates: HashMap<i32, input::edge_swipe::EdgeSwipeCandidate>,

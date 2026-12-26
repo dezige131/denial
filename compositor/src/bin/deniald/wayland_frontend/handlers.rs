@@ -2368,16 +2368,26 @@ impl XdgShellHandler for RuntimeState {
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
-        let start_data = self
+        let pointer_start = self
             .frontend_mut()
             .take_client_pointer_press(surface.wl_surface(), serial)
             .or_else(|| checked_pointer_grab(&seat, surface.wl_surface(), serial));
-        let Some(start_data) = start_data else {
-            warn!(
-                ?serial,
-                "rejected XDG move without a matching implicit grab"
-            );
-            return;
+        let touch_press = if pointer_start.is_none() && !self.secure_session_locked() {
+            self.frontend_mut()
+                .take_client_touch_press(surface.wl_surface(), serial)
+        } else {
+            None
+        };
+        let start_location = match (&pointer_start, &touch_press) {
+            (Some(start_data), _) => start_data.location,
+            (None, Some(press)) => press.location,
+            (None, None) => {
+                warn!(
+                    ?serial,
+                    "rejected XDG move without a matching implicit grab"
+                );
+                return;
+            }
         };
         let (initial_location, pending_restore) = {
             let frontend = self.frontend();
@@ -2387,7 +2397,7 @@ impl XdgShellHandler for RuntimeState {
             )
         };
         if pending_restore.is_none() {
-            self.frontend_mut().queue_drag_position(start_data.location);
+            self.frontend_mut().queue_drag_position(start_location);
             let geometry = self.frontend().window_geometry_target(&window);
             queue_window_placement(
                 self,
@@ -2397,13 +2407,24 @@ impl XdgShellHandler for RuntimeState {
                 WindowPlacementChange::Move,
             );
         }
-        let pointer = seat.get_pointer().expect("seat has no pointer");
-        pointer.set_grab(
-            self,
-            MoveSurfaceGrab::new(start_data, window, initial_location, pending_restore),
-            serial,
-            Focus::Clear,
-        );
+        if let Some(start_data) = pointer_start {
+            let pointer = seat.get_pointer().expect("seat has no pointer");
+            pointer.set_grab(
+                self,
+                MoveSurfaceGrab::new(start_data, window, initial_location, pending_restore),
+                serial,
+                Focus::Clear,
+            );
+        } else if let Some(press) = touch_press {
+            input::start_client_touch_window_grab(self, press, |start_data| {
+                MoveSurfaceGrab::new_compositor(
+                    start_data,
+                    window,
+                    initial_location,
+                    pending_restore,
+                )
+            });
+        }
         self.scene_sync.mark_dirty();
     }
 
@@ -2431,17 +2452,23 @@ impl XdgShellHandler for RuntimeState {
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
-        let start_data = self
+        let pointer_start = self
             .frontend_mut()
             .take_client_pointer_press(surface.wl_surface(), serial)
             .or_else(|| checked_pointer_grab(&seat, surface.wl_surface(), serial));
-        let Some(start_data) = start_data else {
+        let touch_press = if pointer_start.is_none() && !self.secure_session_locked() {
+            self.frontend_mut()
+                .take_client_touch_press(surface.wl_surface(), serial)
+        } else {
+            None
+        };
+        if pointer_start.is_none() && touch_press.is_none() {
             warn!(
                 ?serial,
                 "rejected XDG resize without a matching implicit grab"
             );
             return;
-        };
+        }
         let (initial_location, initial_size) = {
             let frontend = self.frontend();
             (
@@ -2461,13 +2488,25 @@ impl XdgShellHandler for RuntimeState {
         }
         self.frontend()
             .prepare_window_interactive_resize(&window, initial_size, false);
-        let pointer = seat.get_pointer().expect("seat has no pointer");
-        pointer.set_grab(
-            self,
-            ResizeSurfaceGrab::new(start_data, window, edges, initial_location, initial_size),
-            serial,
-            Focus::Clear,
-        );
+        if let Some(start_data) = pointer_start {
+            let pointer = seat.get_pointer().expect("seat has no pointer");
+            pointer.set_grab(
+                self,
+                ResizeSurfaceGrab::new(start_data, window, edges, initial_location, initial_size),
+                serial,
+                Focus::Clear,
+            );
+        } else if let Some(press) = touch_press {
+            input::start_client_touch_window_grab(self, press, |start_data| {
+                ResizeSurfaceGrab::new_compositor(
+                    start_data,
+                    window,
+                    edges,
+                    initial_location,
+                    initial_size,
+                )
+            });
+        }
         self.scene_sync.mark_dirty();
     }
 

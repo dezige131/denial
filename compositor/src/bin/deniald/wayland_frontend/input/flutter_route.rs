@@ -40,6 +40,7 @@ pub(in super::super) fn claim_widget_touch(
             frontend.flutter_observed_touch_slots.remove(&slot);
             frontend.flutter_touch_slots.insert(slot);
             frontend.client_touch_routes.remove(&slot);
+            frontend.client_touch_presses.remove(slot);
             frontend.edge_swipe_candidates.remove(&slot);
         }
         if frontend.client_touch_routes.is_empty() {
@@ -105,6 +106,7 @@ pub(in super::super) fn cancel_captured_touch_routes(
                 .collect();
             for &slot in &widget_slots {
                 frontend.client_touch_routes.remove(&slot);
+                frontend.client_touch_presses.remove(slot);
                 frontend.edge_swipe_candidates.remove(&slot);
                 if frontend
                     .flutter_observed_touch_slots
@@ -120,6 +122,7 @@ pub(in super::super) fn cancel_captured_touch_routes(
                 flutter_slots.push(observed_slot);
             }
             frontend.client_touch_routes.clear();
+            frontend.client_touch_presses.clear();
             frontend.client_touch_frame_pending = false;
         } else if frontend.client_touch_routes.is_empty() {
             frontend.client_touch_frame_pending = false;
@@ -528,6 +531,15 @@ pub(super) fn process_flutter_input_event(
                             .flatten();
                     let scale = {
                         let frontend = state.frontend_mut();
+                        if route.widget_id.is_none() && route.layer_root.is_none() {
+                            frontend.client_touch_presses.remember(
+                                slot,
+                                serial,
+                                route.surface.clone(),
+                                touch_event.time(),
+                                position,
+                            );
+                        }
                         frontend.client_touch_routes.insert(slot, route);
                         frontend.client_touch_frame_pending = true;
                         let candidate = frontend.input_layout.as_ref().and_then(|layout| {
@@ -639,7 +651,12 @@ pub(super) fn process_flutter_input_event(
                 );
             }
             let motion_target = {
-                let frontend = state.frontend();
+                let frontend = state.frontend_mut();
+                if frontend.client_touch_routes.contains_key(&slot) {
+                    frontend
+                        .client_touch_presses
+                        .update(slot, touch_event.time(), position);
+                }
                 frontend.client_touch_routes.get(&slot).map(|route| {
                     let touch = frontend.seat.get_touch().expect("seat has no touch");
                     if touch.is_grabbed() {
@@ -713,11 +730,11 @@ pub(super) fn process_flutter_input_event(
             {
                 state.flutter_input.handle(&event);
             }
-            let client_target = state
-                .frontend_mut()
-                .client_touch_routes
-                .remove(&slot)
-                .is_some();
+            let client_target = {
+                let frontend = state.frontend_mut();
+                frontend.client_touch_presses.remove(slot);
+                frontend.client_touch_routes.remove(&slot).is_some()
+            };
             if client_target {
                 let touch = state
                     .frontend()
@@ -795,7 +812,11 @@ pub(super) fn process_flutter_input_event(
                 if observed {
                     state.flutter_input.handle(&event);
                 }
-                let removed_route = state.frontend_mut().client_touch_routes.remove(&slot);
+                let removed_route = {
+                    let frontend = state.frontend_mut();
+                    frontend.client_touch_presses.remove(slot);
+                    frontend.client_touch_routes.remove(&slot)
+                };
                 if let Some(route) = removed_route {
                     let touch = state
                         .frontend()
@@ -816,6 +837,7 @@ pub(super) fn process_flutter_input_event(
                             let frontend = state.frontend_mut();
                             for other_slot in extra_slots {
                                 frontend.client_touch_routes.remove(&other_slot);
+                                frontend.client_touch_presses.remove(other_slot);
                                 frontend.edge_swipe_candidates.remove(&other_slot);
                                 if frontend
                                     .flutter_observed_touch_slots
@@ -838,6 +860,7 @@ pub(super) fn process_flutter_input_event(
                         let orphaned_observed: Vec<i32> = {
                             let frontend = state.frontend_mut();
                             frontend.client_touch_routes.clear();
+                            frontend.client_touch_presses.clear();
                             frontend.client_touch_frame_pending = false;
                             frontend
                                 .flutter_observed_touch_slots
@@ -1741,6 +1764,57 @@ pub(super) fn begin_super_pointer_grab(
         }
     }
     true
+}
+
+/// Hands a client-owned touch contact over to a compositor-owned `PointerGrab`
+/// (used by touch-initiated `xdg_toplevel.move` and `xdg_toplevel.resize`).
+///
+/// Cancels the client's `wl_touch` sequence and clears any unstarted shell
+/// gesture tracking for `press.slot`, installs the grab with `Focus::Clear`
+/// before seeding the synthetic `BTN_LEFT` press so no stray pointer click can
+/// leak to a focused client, and binds `shell_touch_grab_slot` to `press.slot`
+/// so subsequent touch motion and release drive and end the grab.
+pub(in super::super) fn start_client_touch_window_grab<G>(
+    state: &mut RuntimeState,
+    press: ClientTouchPress,
+    make_grab: impl FnOnce(GrabStartData<RuntimeState>) -> G,
+) where
+    G: smithay::input::pointer::PointerGrab<RuntimeState> + 'static,
+{
+    let grab_serial = SERIAL_COUNTER.next_serial();
+    let gesture_update = state
+        .frontend_mut()
+        .touch_gestures
+        .cancel_at(press.slot, press.time.micros());
+    apply_touch_gesture_update(state, gesture_update);
+    cancel_captured_touch_routes(state, &[press.slot]);
+    state.frontend_mut().edge_swipe_candidates.clear();
+    let pointer = state
+        .frontend()
+        .seat
+        .get_pointer()
+        .expect("seat has no pointer");
+    let start_data = GrabStartData {
+        focus: None,
+        button: BTN_LEFT,
+        location: press.location,
+    };
+    {
+        let frontend = state.frontend_mut();
+        frontend.set_compositor_pointer_grab_active(true);
+        frontend.shell_touch_grab_slot = Some(press.slot);
+    }
+    pointer.set_grab(state, make_grab(start_data), grab_serial, Focus::Clear);
+    pointer.button(
+        state,
+        &ButtonEvent {
+            button: BTN_LEFT,
+            state: ButtonState::Pressed,
+            serial: grab_serial,
+            time: press.time,
+        },
+    );
+    pointer.frame(state);
 }
 
 /// Starts a compositor-owned move or resize of `window_id` from the pointer

@@ -90,6 +90,7 @@ pub(super) use flutter_route::claim_widget_touch;
 use flutter_route::process_flutter_input_event;
 pub(crate) use flutter_route::reconcile_flutter_pointer_route;
 pub(super) use flutter_route::release_client_geometry_for_shell_grab;
+pub(super) use flutter_route::start_client_touch_window_grab;
 
 /// Cancel the whole client sequence before retiring any of its surface routes.
 /// wl_touch.cancel is client-wide, not a per-slot or per-surface event.
@@ -128,6 +129,7 @@ pub(super) fn cancel_touch_for_surface(state: &mut RuntimeState, surface: &WlSur
             let frontend = state.frontend_mut();
             for slot in widget_slots {
                 frontend.client_touch_routes.remove(&slot);
+                frontend.client_touch_presses.remove(slot);
                 frontend.edge_swipe_candidates.remove(&slot);
                 if frontend.flutter_observed_touch_slots.remove(&slot).is_some() {
                     frontend.flutter_touch_slots.insert(slot);
@@ -172,6 +174,7 @@ pub(super) fn cancel_touch_for_surface(state: &mut RuntimeState, surface: &WlSur
         {
             let frontend = state.frontend_mut();
             frontend.client_touch_routes.clear();
+            frontend.client_touch_presses.clear();
             frontend.edge_swipe_candidates.clear();
             frontend.client_touch_frame_pending = false;
         }
@@ -977,6 +980,193 @@ pub(super) struct ClientPointerPress {
     location: Point<f64, Logical>,
 }
 
+/// An active `wl_touch.down` contact delivered to a non-widget Wayland client.
+///
+/// Tracks the contact's latest logical position and timestamp alongside its
+/// `down` serial so touch-initiated `xdg_toplevel.move` and
+/// `xdg_toplevel.resize` requests (which clients often emit after drag slop on
+/// motion) validate the touch serial and start seamlessly at the current
+/// contact position.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ClientTouchPress<S = WlSurface> {
+    pub(super) slot: i32,
+    pub(super) serial: Serial,
+    pub(super) surface: S,
+    pub(super) time: InputTime,
+    pub(super) location: Point<f64, Logical>,
+}
+
+#[derive(Debug)]
+pub(super) struct ClientTouchPresses<S = WlSurface> {
+    entries: HashMap<i32, ClientTouchPress<S>>,
+}
+
+impl<S> Default for ClientTouchPresses<S> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<S> ClientTouchPresses<S> {
+    pub(super) fn remember(
+        &mut self,
+        slot: i32,
+        serial: Serial,
+        surface: S,
+        time: InputTime,
+        location: Point<f64, Logical>,
+    ) {
+        self.entries.insert(
+            slot,
+            ClientTouchPress {
+                slot,
+                serial,
+                surface,
+                time,
+                location,
+            },
+        );
+    }
+
+    pub(super) fn update(&mut self, slot: i32, time: InputTime, location: Point<f64, Logical>) {
+        if let Some(press) = self.entries.get_mut(&slot) {
+            press.time = time;
+            press.location = location;
+        }
+    }
+
+    pub(super) fn remove(&mut self, slot: i32) {
+        self.entries.remove(&slot);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn retain_slots(&mut self, mut keep: impl FnMut(i32) -> bool) {
+        self.entries.retain(|&slot, _| keep(slot));
+    }
+
+    pub(super) fn take_matching(
+        &mut self,
+        serial: Serial,
+        mut matches_client: impl FnMut(&S) -> bool,
+        mut slot_is_active: impl FnMut(i32) -> bool,
+    ) -> Option<ClientTouchPress<S>> {
+        let slot = self.entries.iter().find_map(|(&slot, press)| {
+            (press.serial == serial && matches_client(&press.surface) && slot_is_active(slot))
+                .then_some(slot)
+        })?;
+        self.entries.remove(&slot)
+    }
+}
+
+#[cfg(test)]
+mod client_touch_press_tests {
+    use super::ClientTouchPresses;
+    use smithay::backend::input::InputTime;
+    use smithay::utils::{Point, Serial};
+
+    #[test]
+    fn matches_active_touch_serial_and_tracks_latest_motion_location() {
+        let mut presses = ClientTouchPresses::default();
+        let down_serial = Serial::from(42);
+        presses.remember(
+            0,
+            down_serial,
+            "client-a",
+            InputTime::from_millis(100),
+            Point::from((120.0, 80.0)),
+        );
+        presses.update(0, InputTime::from_millis(130), Point::from((138.0, 86.0)));
+
+        let taken = presses
+            .take_matching(down_serial, |client| *client == "client-a", |slot| slot == 0)
+            .expect("matching active touch press should be returned");
+        assert_eq!(taken.slot, 0);
+        assert_eq!(taken.serial, down_serial);
+        assert_eq!(taken.time, InputTime::from_millis(130));
+        assert_eq!(taken.location, Point::from((138.0, 86.0)));
+
+        // Consuming once prevents a duplicate XDG move request for the same serial.
+        assert!(
+            presses
+                .take_matching(down_serial, |client| *client == "client-a", |_| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_mismatched_serial_other_client_or_inactive_slot() {
+        let mut presses = ClientTouchPresses::default();
+        let serial = Serial::from(99);
+        presses.remember(
+            1,
+            serial,
+            "client-a",
+            InputTime::from_millis(200),
+            Point::from((200.0, 100.0)),
+        );
+
+        assert!(
+            presses
+                .take_matching(Serial::from(100), |c| *c == "client-a", |_| true)
+                .is_none()
+        );
+        assert!(
+            presses
+                .take_matching(serial, |c| *c == "client-b", |_| true)
+                .is_none()
+        );
+        assert!(
+            presses
+                .take_matching(serial, |c| *c == "client-a", |_| false)
+                .is_none()
+        );
+
+        // Removing the slot on TouchUp/TouchCancel prevents late XDG move from grabbing.
+        presses.remove(1);
+        assert!(
+            presses
+                .take_matching(serial, |c| *c == "client-a", |_| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn retain_slots_drops_invalidated_window_contacts() {
+        let mut presses = ClientTouchPresses::default();
+        presses.remember(
+            0,
+            Serial::from(1),
+            "client-a",
+            InputTime::from_millis(10),
+            Point::from((10.0, 10.0)),
+        );
+        presses.remember(
+            1,
+            Serial::from(2),
+            "client-b",
+            InputTime::from_millis(20),
+            Point::from((20.0, 20.0)),
+        );
+
+        presses.retain_slots(|slot| slot == 1);
+        assert!(
+            presses
+                .take_matching(Serial::from(1), |c| *c == "client-a", |_| true)
+                .is_none()
+        );
+        assert!(
+            presses
+                .take_matching(Serial::from(2), |c| *c == "client-b", |_| true)
+                .is_some()
+        );
+    }
+}
+
 /// A compositor-forced pointer release remains authoritative until the user
 /// deliberately clicks the same toplevel again. Clients may destroy and
 /// recreate their protocol constraint after receiving `unlocked`; keying this
@@ -1322,6 +1512,8 @@ impl WaylandFrontend {
         }
         self.client_touch_routes
             .retain(|_, route| route.window.as_ref() != Some(window));
+        self.client_touch_presses
+            .retain_slots(|slot| self.client_touch_routes.contains_key(&slot));
     }
 
     fn window_id_for_input_surface(&self, surface: &WlSurface) -> Option<u64> {
@@ -1382,6 +1574,30 @@ impl WaylandFrontend {
             button: press.button,
             location: press.location,
         })
+    }
+
+    pub(super) fn take_client_touch_press(
+        &mut self,
+        surface: &WlSurface,
+        serial: Serial,
+    ) -> Option<ClientTouchPress> {
+        if self.shell_touch_grab_slot.is_some()
+            || self.shell_window_grab_active
+            || self.clipboard_drag_active
+            || !self.wayland_pointer_buttons.is_empty()
+            || self
+                .seat
+                .get_pointer()
+                .is_none_or(|pointer| pointer.is_grabbed())
+        {
+            return None;
+        }
+        let routes = &self.client_touch_routes;
+        self.client_touch_presses.take_matching(
+            serial,
+            |press_surface| press_surface.id().same_client_as(&surface.id()),
+            |slot| routes.contains_key(&slot),
+        )
     }
 }
 
@@ -2917,6 +3133,7 @@ fn reset_input_devices(state: &mut RuntimeState, reset: InputDeviceReset) {
             frontend.flutter_touch_slots.clear();
             frontend.flutter_observed_touch_slots.clear();
             frontend.client_touch_routes.clear();
+            frontend.client_touch_presses.clear();
             frontend.edge_swipe_candidates.clear();
             frontend.client_touch_frame_pending = false;
         }

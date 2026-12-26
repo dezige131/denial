@@ -1875,6 +1875,7 @@ impl WaylandFrontend {
             }
             for slot in stale_touch_slots {
                 self.client_touch_routes.remove(&slot);
+                self.client_touch_presses.remove(slot);
             }
             if stable_id.is_some_and(|stable_id| {
                 self.routed_pointer_target == RoutedPointerTarget::Client(stable_id)
